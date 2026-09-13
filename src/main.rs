@@ -1,10 +1,16 @@
 mod config;
+mod repository;
 
 use anyhow::Result;
 use config::Config;
+use repository::RepositoryClient;
 
 fn main() -> Result<()> {
-    let _config = Config::from_env()?;
-    println!("Конфигурация проверена. Остальные компоненты бота пока не реализованы.");
+    let config = Config::from_env()?;
+    let repository = RepositoryClient::try_new(&config.dailies_repo_url)?;
+    println!(
+        "Локальная копия репозитория: {}",
+        repository.path().display()
+    );
     Ok(())
 }
