@@ -1,4 +1,5 @@
 mod config;
+mod daily;
 mod repository;
 
 use anyhow::Result;
