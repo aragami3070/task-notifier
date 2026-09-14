@@ -11,6 +11,8 @@ use anyhow::{Context, Result, bail, ensure};
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(180);
 const CHECK_INTERVAL: Duration = Duration::from_millis(100);
+const STDERR_CAPTURE_LIMIT: usize = 64 * 1024;
+const STDERR_MESSAGE_LIMIT: usize = 3000;
 
 pub(crate) struct RepositoryClient {
     path: PathBuf,
@@ -54,13 +56,15 @@ impl RepositoryClient {
                 .parent()
                 .context("у пути локальной копии нет родительской папки")?;
             fs::create_dir_all(parent).context("не удалось создать папку для репозитория")?;
-            run_git(
+            run_git_with_timeout(
                 Command::new("git")
                     .args(["clone", "--"])
                     .arg(url)
                     .arg(&path)
                     .stdout(Stdio::null()),
                 "клонирование",
+                GIT_TIMEOUT,
+                Some(url),
             )?;
         }
 
@@ -85,24 +89,70 @@ impl RepositoryClient {
 }
 
 fn run_git(command: &mut Command, action: &str) -> Result<Vec<u8>> {
-    run_git_with_timeout(command, action, GIT_TIMEOUT)
+    run_git_with_timeout(command, action, GIT_TIMEOUT, None)
 }
 
-fn run_git_with_timeout(command: &mut Command, action: &str, timeout: Duration) -> Result<Vec<u8>> {
+fn run_git_with_timeout(
+    command: &mut Command,
+    action: &str,
+    timeout: Duration,
+    redact_url: Option<&str>,
+) -> Result<Vec<u8>> {
     let mut child = command
-        .stderr(Stdio::null())
+        .stderr(if redact_url.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .spawn()
         .with_context(|| format!("не удалось запустить git: {action}"))?;
+    let stderr_reader = child.stderr.take().map(|mut pipe| {
+        thread::spawn(move || {
+            let mut captured = Vec::new();
+            let mut overflow = false;
+            let mut buffer = [0_u8; 4096];
+            while let Ok(size) = pipe.read(&mut buffer) {
+                if size == 0 {
+                    break;
+                }
+                if overflow {
+                    continue;
+                }
+                if captured.len() + size > STDERR_CAPTURE_LIMIT {
+                    captured.clear();
+                    overflow = true;
+                } else {
+                    captured.extend_from_slice(&buffer[..size]);
+                }
+            }
+            (captured, overflow)
+        })
+    });
     let started = Instant::now();
     loop {
         if let Some(status) = child
             .try_wait()
             .with_context(|| format!("не удалось дождаться git: {action}"))?
         {
-            ensure!(
-                status.success(),
-                "git: {action} завершилось с кодом {status}"
-            );
+            let (stderr, overflow) = stderr_reader
+                .map(|reader| reader.join().unwrap_or_default())
+                .unwrap_or_default();
+            if !status.success() {
+                let detail = if overflow {
+                    "stderr Git слишком длинный; подробности опущены".to_owned()
+                } else {
+                    let detail = String::from_utf8_lossy(&stderr);
+                    let redacted = match redact_url {
+                        Some(url) => detail.replace(url, "<DAILIES_REPO_URL>"),
+                        None => detail.to_string(),
+                    };
+                    redacted.trim().chars().take(STDERR_MESSAGE_LIMIT).collect()
+                };
+                if detail.is_empty() {
+                    bail!("git: {action} завершилось с кодом {status}");
+                }
+                bail!("git: {action} завершилось с кодом {status}: {detail}");
+            }
             let mut stdout = Vec::new();
             if let Some(mut pipe) = child.stdout.take() {
                 pipe.read_to_end(&mut stdout)
@@ -188,6 +238,26 @@ mod tests {
     }
 
     #[test]
+    fn clone_error_keeps_git_reason_without_exposing_repository_url() -> Result<()> {
+        let dir = TestDir::new()?;
+        let url = dir.0.join("credential-secret-repository");
+        let url = url.to_string_lossy().into_owned();
+        let error = RepositoryClient::try_new_at(&url, dir.0.join("repository"))
+            .err()
+            .expect("несуществующий репозиторий должен вызвать ошибку");
+        let message = error.to_string();
+
+        assert!(
+            message.contains("клонирование завершилось с кодом"),
+            "{message}"
+        );
+        assert!(message.contains("fatal:"), "{message}");
+        assert!(message.contains("<DAILIES_REPO_URL>"), "{message}");
+        assert!(!message.contains("credential-secret"), "{message}");
+        Ok(())
+    }
+
+    #[test]
     fn failed_pull_keeps_todays_local_reminders_available() -> Result<()> {
         let dir = TestDir::new()?;
         let path = dir.0.join("repository");
@@ -247,6 +317,7 @@ mod tests {
             Command::new("sleep").arg("2"),
             "тест таймаута",
             Duration::from_millis(50),
+            None,
         )
         .unwrap_err();
 

@@ -32,7 +32,13 @@ pub(crate) struct App {
 impl App {
     pub(crate) fn try_new(config: Config) -> Result<Self> {
         let telegram = TelegramClient::try_new(config.telegram_bot_token, config.telegram_chat_id)?;
-        let repository = RepositoryClient::try_new(&config.dailies_repo_url)?;
+        let repository = match RepositoryClient::try_new(&config.dailies_repo_url) {
+            Ok(repository) => repository,
+            Err(error) => {
+                report_repository_startup_error(&telegram, &error);
+                return Err(error);
+            }
+        };
         let state = AppState::try_new(repository, config.dailies_dir, "data/delivery.state")?;
         Ok(Self {
             state,

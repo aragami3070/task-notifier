@@ -180,9 +180,14 @@ fn failed_pull_still_sends_local_due_reminders_once() -> Result<()> {
 
 #[test]
 fn startup_repository_error_is_sent_to_telegram() -> Result<()> {
+    let dir = TestDir::new()?;
+    let url = dir.0.join("credential-secret-repository");
+    let url = url.to_string_lossy().into_owned();
+    let error = RepositoryClient::try_new_for_test(&url, dir.0.join("repository"))
+        .err()
+        .context("ожидалась ошибка клонирования")?;
     let (api_url, server) = mock_telegram(1)?;
     let telegram = TelegramClient::try_new_for_test("test-token".to_owned(), 42, &api_url)?;
-    let error = anyhow::anyhow!("git: клонирование завершилось с кодом 128: Permission denied");
 
     report_repository_startup_error(&telegram, &error);
 
@@ -190,8 +195,10 @@ fn startup_repository_error_is_sent_to_telegram() -> Result<()> {
         .join()
         .map_err(|_| anyhow::anyhow!("сервер упал"))??;
     assert!(messages[0].contains("Бот не запустился"));
-    assert!(messages[0].contains("клонирование завершилось с кодом 128"));
-    assert!(messages[0].contains("Permission denied"));
+    assert!(messages[0].contains("клонирование завершилось с кодом"));
+    assert!(messages[0].contains("fatal:"));
+    assert!(messages[0].contains("<DAILIES_REPO_URL>"));
+    assert!(!messages[0].contains("credential-secret"));
     assert!(messages[0].contains("перезапустите контейнер"));
     Ok(())
 }
