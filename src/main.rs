@@ -1,6 +1,7 @@
 mod config;
 mod daily;
 mod repository;
+mod state;
 
 use anyhow::Result;
 use config::Config;

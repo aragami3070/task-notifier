@@ -1,4 +1,4 @@
-use std::{fs, io::ErrorKind, path::Path};
+use std::{fmt, fs, io::ErrorKind, path::Path};
 
 use anyhow::{Context, Result, ensure};
 use chrono::NaiveDate;
@@ -27,6 +27,12 @@ impl DailyTime {
             "некорректное время {hour:02}:{minute:02}: часы должны быть 0..23, минуты 0..59"
         );
         Ok(Self { hour, minute })
+    }
+}
+
+impl fmt::Display for DailyTime {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{:02}:{:02}", self.hour, self.minute)
     }
 }
 
