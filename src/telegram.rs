@@ -33,6 +33,11 @@ impl TelegramClient {
         Self::try_new_at(token, chat_id, API_URL)
     }
 
+    #[cfg(test)]
+    pub(crate) fn try_new_for_test(token: String, chat_id: i64, base_url: &str) -> Result<Self> {
+        Self::try_new_at(token, chat_id, base_url)
+    }
+
     fn try_new_at(token: String, chat_id: i64, base_url: &str) -> Result<Self> {
         ensure!(!token.is_empty(), "токен Telegram не задан");
         ensure!(chat_id > 0, "ID личного чата должен быть положительным");

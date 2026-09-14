@@ -283,9 +283,26 @@ impl App {
     }
 }
 
+fn report_repository_startup_error(telegram: &TelegramClient, error: &anyhow::Error) {
+    let message = format!(
+        "Бот не запустился: не удалось подготовить локальный репозиторий.\n\
+         Причина: {error:#}\n\
+         Проверьте DAILIES_REPO_URL, доступ к репозиторию и origin в data/repository. \
+         После исправления перезапустите контейнер."
+    );
+    eprintln!("{message}");
+    if let Err(send_error) = telegram.send_message(&message) {
+        eprintln!("Не удалось сообщить об ошибке запуска в Telegram: {send_error:#}");
+    }
+}
+
 fn should_sync(has_synced: bool, last_pull_date: Option<NaiveDate>, tick: &Tick) -> bool {
     !has_synced || (tick.pull_due && last_pull_date != Some(tick.date))
 }
+
+#[cfg(test)]
+#[path = "test.rs"]
+mod test;
 
 #[cfg(test)]
 mod tests {

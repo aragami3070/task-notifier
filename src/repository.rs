@@ -21,6 +21,11 @@ impl RepositoryClient {
         Self::try_new_at(url, PathBuf::from("data/repository"))
     }
 
+    #[cfg(test)]
+    pub(crate) fn try_new_for_test(url: &str, path: PathBuf) -> Result<Self> {
+        Self::try_new_at(url, path)
+    }
+
     fn try_new_at(url: &str, path: PathBuf) -> Result<Self> {
         ensure!(!url.trim().is_empty(), "адрес репозитория не задан");
 
