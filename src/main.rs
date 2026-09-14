@@ -1,18 +1,16 @@
+mod app;
 mod config;
 mod daily;
 mod repository;
+mod schedule;
 mod state;
+mod telegram;
 
 use anyhow::Result;
+use app::App;
 use config::Config;
-use repository::RepositoryClient;
 
 fn main() -> Result<()> {
     let config = Config::from_env()?;
-    let repository = RepositoryClient::try_new(&config.dailies_repo_url)?;
-    println!(
-        "Локальная копия репозитория: {}",
-        repository.path().display()
-    );
-    Ok(())
+    App::try_new(config)?.run()
 }

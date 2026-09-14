@@ -1,0 +1,332 @@
+use std::{thread, time::Duration};
+
+use anyhow::Result;
+use chrono::{NaiveDate, Utc};
+use chrono_tz::Tz;
+
+use crate::{
+    config::Config,
+    daily::DailySnapshot,
+    repository::RepositoryClient,
+    schedule::Tick,
+    state::{AppState, ReminderKey},
+    telegram::{BotCommand, TelegramClient, reminder_text, summary_text},
+};
+
+const STALE_NOTE: &str = "⚠ Git не обновился; данные из локальной копии.\n";
+
+pub(crate) struct App {
+    state: AppState,
+    telegram: TelegramClient,
+    timezone: Tz,
+    offset: Option<i64>,
+    last_tick: Option<i64>,
+    last_sync_attempt: Option<i64>,
+    last_pull_date: Option<NaiveDate>,
+    has_synced: bool,
+    sync_error_notified: bool,
+    data_error_notified: bool,
+    delivery_error_notified_date: Option<NaiveDate>,
+}
+
+impl App {
+    pub(crate) fn try_new(config: Config) -> Result<Self> {
+        let telegram = TelegramClient::try_new(config.telegram_bot_token, config.telegram_chat_id)?;
+        let repository = RepositoryClient::try_new(&config.dailies_repo_url)?;
+        let state = AppState::try_new(repository, config.dailies_dir, "data/delivery.state")?;
+        Ok(Self {
+            state,
+            telegram,
+            timezone: config.timezone,
+            offset: None,
+            last_tick: None,
+            last_sync_attempt: None,
+            last_pull_date: None,
+            has_synced: false,
+            sync_error_notified: false,
+            data_error_notified: false,
+            delivery_error_notified_date: None,
+        })
+    }
+
+    pub(crate) fn run(mut self) -> Result<()> {
+        eprintln!("Бот запущен, часовой пояс: {}", self.timezone);
+        loop {
+            let now = Utc::now().with_timezone(&self.timezone);
+            let tick = Tick::at(now)?;
+            if self.last_tick != Some(tick.minute) {
+                self.last_tick = Some(tick.minute);
+                self.on_tick(&tick);
+            }
+
+            let timeout = Tick::poll_timeout(Utc::now().with_timezone(&self.timezone));
+            match self.telegram.poll_commands(self.offset, timeout) {
+                Ok(polled) => {
+                    self.offset = polled.next_offset;
+                    for command in polled.commands {
+                        self.handle_command(command)?;
+                    }
+                }
+                Err(error) => {
+                    eprintln!("Ошибка получения команд Telegram: {error:#}");
+                    thread::sleep(Duration::from_secs(5));
+                }
+            }
+        }
+    }
+
+    fn on_tick(&mut self, tick: &Tick) {
+        if should_sync(self.has_synced, self.last_pull_date, tick)
+            && self.last_sync_attempt != Some(tick.minute)
+        {
+            self.last_sync_attempt = Some(tick.minute);
+            if let Err(error) = self.sync(tick) {
+                eprintln!("Ошибка синхронизации: {error:#}");
+                if !self.sync_error_notified {
+                    self.sync_error_notified = self.notify_error(self.sync_failure_message());
+                }
+            } else {
+                self.sync_error_notified = false;
+            }
+        }
+        let current = match Tick::at(Utc::now().with_timezone(&self.timezone)) {
+            Ok(current) => current,
+            Err(error) => {
+                eprintln!("Не удалось определить текущее время: {error:#}");
+                return;
+            }
+        };
+        if current.date != tick.date {
+            return;
+        }
+        self.process_day_logged(&current);
+    }
+
+    fn sync(&mut self, tick: &Tick) -> Result<()> {
+        let result = self.state.sync(tick.date);
+        self.has_synced = self.state.last_pull_succeeded();
+        if self.has_synced && tick.pull_due {
+            self.last_pull_date = Some(tick.date);
+        }
+        result
+    }
+
+    fn process_day_logged(&mut self, tick: &Tick) {
+        match self.process_day(tick) {
+            Ok(()) => {
+                self.data_error_notified = false;
+                if self.has_synced {
+                    self.sync_error_notified = false;
+                }
+            }
+            Err(error) => {
+                eprintln!("Ошибка обработки дейлика за {}: {error:#}", tick.date);
+                if !self.data_error_notified {
+                    self.data_error_notified = self.notify_error(
+                        "Не удалось прочитать сегодняшний дейлик. Подробности в логах.",
+                    );
+                }
+            }
+        }
+    }
+
+    fn process_day(&mut self, tick: &Tick) -> Result<()> {
+        self.state.reload_local(tick.date)?;
+        if tick.summary_due {
+            self.send_summary_if_needed(tick);
+        }
+        let pending = self.pending_reminders(tick)?;
+        if !pending.is_empty() {
+            eprintln!("Напоминаний к отправке за {}: {}", tick.date, pending.len());
+        }
+        for (key, text) in pending {
+            if Utc::now().with_timezone(&self.timezone).date_naive() != tick.date {
+                eprintln!("Дата изменилась во время отправки; старые напоминания пропущены");
+                break;
+            }
+            match self.telegram.send_message(&text) {
+                Ok(()) => match self.state.delivery_mut().mark_reminder_sent(&key) {
+                    Ok(_) => eprintln!("Напоминание отправлено за {}", tick.date),
+                    Err(error) => self.report_delivery_error(tick.date, &error),
+                },
+                Err(error) => self.report_delivery_error(tick.date, &error),
+            }
+        }
+        Ok(())
+    }
+
+    fn send_summary_if_needed(&mut self, tick: &Tick) {
+        if Utc::now().with_timezone(&self.timezone).date_naive() != tick.date {
+            return;
+        }
+        let missing = matches!(self.state.snapshot(), DailySnapshot::Missing { .. });
+        if missing && !self.has_synced {
+            return;
+        }
+        let delivery = self.state.delivery();
+        let already_sent =
+            delivery.summary_sent(tick.date) || (missing && delivery.missing_sent(tick.date));
+        if already_sent {
+            return;
+        }
+        let result = summary_text(self.state.snapshot())
+            .map(|text| self.with_freshness_note(text))
+            .and_then(|text| self.telegram.send_message(&text))
+            .and_then(|()| {
+                if missing {
+                    self.state.delivery_mut().mark_missing_sent(tick.date)?;
+                } else {
+                    self.state.delivery_mut().mark_summary_sent(tick.date)?;
+                }
+                Ok(())
+            });
+        match result {
+            Ok(()) => eprintln!("Утренняя сводка за {} отправлена", tick.date),
+            Err(error) => self.report_delivery_error(tick.date, &error),
+        }
+    }
+
+    fn pending_reminders(&self, tick: &Tick) -> Result<Vec<(ReminderKey, String)>> {
+        let DailySnapshot::Loaded { dailies, .. } = self.state.snapshot() else {
+            return Ok(Vec::new());
+        };
+        let scheduled = dailies.due_by(tick.time);
+        let keys = ReminderKey::for_tasks(tick.date, &scheduled)?;
+        scheduled
+            .iter()
+            .zip(keys)
+            .filter(|(_, key)| !self.state.delivery().reminder_sent(key))
+            .map(|(task, key)| Ok((key, self.with_freshness_note(reminder_text(task)?))))
+            .collect()
+    }
+
+    fn handle_command(&mut self, command: BotCommand) -> Result<()> {
+        match command {
+            BotCommand::Start => {
+                if let Err(error) = self
+                    .telegram
+                    .send_message("Бот работает. /pull — обновить дейлики.")
+                {
+                    eprintln!("Не удалось ответить на /start: {error:#}");
+                }
+            }
+            BotCommand::Pull => {
+                let tick = Tick::at(Utc::now().with_timezone(&self.timezone))?;
+                self.last_sync_attempt = Some(tick.minute);
+                match self.sync(&tick) {
+                    Ok(()) => {
+                        self.sync_error_notified = false;
+                        if let Err(error) = self.telegram.send_message("Репозиторий обновлён.")
+                        {
+                            eprintln!("Не удалось ответить на /pull: {error:#}");
+                        }
+                    }
+                    Err(error) => {
+                        eprintln!("Ошибка /pull: {error:#}");
+                        if !self.has_synced {
+                            self.last_pull_date = None;
+                        }
+                        self.sync_error_notified = self.notify_error(self.sync_failure_message());
+                    }
+                }
+                let current = Tick::at(Utc::now().with_timezone(&self.timezone))?;
+                if current.date == tick.date {
+                    self.process_day_logged(&current);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn sync_failure_message(&self) -> &'static str {
+        if self.has_synced {
+            return "Git обновился, но сегодняшний дейлик не удалось прочитать. Подробности в логах.";
+        }
+        match self.state.snapshot() {
+            DailySnapshot::Loaded { .. } => {
+                "Git не обновился. Напоминания продолжатся из локальной копии. Подробности в логах."
+            }
+            DailySnapshot::Missing { .. } => {
+                "Git не обновился, а сегодняшнего файла нет в локальной копии. Подробности в логах."
+            }
+            DailySnapshot::Unloaded => {
+                "Не удалось обновить репозиторий или прочитать дейлик. Подробности в логах."
+            }
+        }
+    }
+
+    fn with_freshness_note(&self, text: String) -> String {
+        if self.has_synced {
+            text
+        } else {
+            format!("{STALE_NOTE}{text}")
+        }
+    }
+
+    fn notify_error(&self, message: &str) -> bool {
+        match self.telegram.send_message(message) {
+            Ok(()) => true,
+            Err(error) => {
+                eprintln!("Не удалось сообщить об ошибке в Telegram: {error:#}");
+                false
+            }
+        }
+    }
+
+    fn report_delivery_error(&mut self, date: NaiveDate, error: &anyhow::Error) {
+        eprintln!("Не удалось отправить уведомление или сохранить отметку: {error:#}");
+        if self.delivery_error_notified_date != Some(date)
+            && self.notify_error("Не удалось отправить одно из уведомлений. Подробности в логах.")
+        {
+            self.delivery_error_notified_date = Some(date);
+        }
+    }
+}
+
+fn should_sync(has_synced: bool, last_pull_date: Option<NaiveDate>, tick: &Tick) -> bool {
+    !has_synced || (tick.pull_due && last_pull_date != Some(tick.date))
+}
+
+#[cfg(test)]
+mod tests {
+    use anyhow::Result;
+    use chrono::TimeZone;
+    use chrono_tz::Europe::Saratov;
+
+    use super::{Tick, should_sync};
+
+    #[test]
+    fn pulls_on_startup_and_once_after_five_each_day() -> Result<()> {
+        let before = Tick::at(
+            Saratov
+                .with_ymd_and_hms(2026, 9, 14, 4, 59, 0)
+                .single()
+                .unwrap(),
+        )?;
+        let five = Tick::at(
+            Saratov
+                .with_ymd_and_hms(2026, 9, 14, 5, 0, 0)
+                .single()
+                .unwrap(),
+        )?;
+        let later = Tick::at(
+            Saratov
+                .with_ymd_and_hms(2026, 9, 14, 12, 0, 0)
+                .single()
+                .unwrap(),
+        )?;
+        let tomorrow = Tick::at(
+            Saratov
+                .with_ymd_and_hms(2026, 9, 15, 5, 0, 0)
+                .single()
+                .unwrap(),
+        )?;
+        assert!(should_sync(false, None, &before));
+        assert!(!should_sync(true, None, &before));
+        assert!(should_sync(true, None, &five));
+        assert!(should_sync(false, None, &later));
+        assert!(!should_sync(true, Some(five.date), &later));
+        assert!(should_sync(true, Some(five.date), &tomorrow));
+        Ok(())
+    }
+}

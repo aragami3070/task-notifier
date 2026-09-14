@@ -13,12 +13,13 @@ use crate::{
     repository::RepositoryClient,
 };
 
-const STATE_VERSION: &str = "task-notifier-state-v1";
+const STATE_VERSION: &str = "task-notifier-state-v2";
 
 #[derive(Clone, Default)]
 struct DeliveryData {
     date: Option<NaiveDate>,
     summary_sent: bool,
+    missing_sent: bool,
     reminders: BTreeSet<String>,
 }
 
@@ -67,6 +68,23 @@ impl DeliveryState {
         self.data.date == Some(date) && self.data.summary_sent
     }
 
+    pub(crate) fn missing_sent(&self, date: NaiveDate) -> bool {
+        self.data.date == Some(date) && self.data.missing_sent
+    }
+
+    pub(crate) fn mark_missing_sent(&mut self, date: NaiveDate) -> Result<bool> {
+        self.ensure_day(date)?;
+        if self.data.missing_sent || self.data.summary_sent {
+            return Ok(false);
+        }
+        let mut next = self.data.clone();
+        next.missing_sent = true;
+        self.save(&next)?;
+        self.data = next;
+        eprintln!("Отмечено сообщение об отсутствующем дейлике за {date}");
+        Ok(true)
+    }
+
     pub(crate) fn mark_summary_sent(&mut self, date: NaiveDate) -> Result<bool> {
         self.ensure_day(date)?;
         if self.data.summary_sent {
@@ -110,7 +128,8 @@ impl DeliveryState {
         }
         let temp = self.path.with_extension("tmp");
         let mut contents = format!(
-            "{STATE_VERSION}\n{date}\n{}\n",
+            "{STATE_VERSION}\n{date}\n{}\n{}\n",
+            if data.missing_sent { "1" } else { "0" },
             if data.summary_sent { "1" } else { "0" }
         );
         for reminder in &data.reminders {
@@ -146,6 +165,11 @@ fn parse_state(contents: &str) -> Result<DeliveryData> {
         .context("в состоянии нет даты")?
         .parse::<NaiveDate>()
         .context("в состоянии неверная дата")?;
+    let missing_sent = match lines.next() {
+        Some("0") => false,
+        Some("1") => true,
+        _ => anyhow::bail!("в состоянии неверная отметка отсутствия дейлика"),
+    };
     let summary_sent = match lines.next() {
         Some("0") => false,
         Some("1") => true,
@@ -164,6 +188,7 @@ fn parse_state(contents: &str) -> Result<DeliveryData> {
     Ok(DeliveryData {
         date: Some(date),
         summary_sent,
+        missing_sent,
         reminders,
     })
 }
@@ -232,7 +257,7 @@ pub(crate) struct AppState {
     dailies_dir: PathBuf,
     snapshot: DailySnapshot,
     delivery: DeliveryState,
-    synchronized_date: Option<NaiveDate>,
+    last_pull_succeeded: bool,
 }
 
 impl AppState {
@@ -246,43 +271,45 @@ impl AppState {
             dailies_dir,
             snapshot: DailySnapshot::Unloaded,
             delivery: DeliveryState::try_open(state_path)?,
-            synchronized_date: None,
+            last_pull_succeeded: false,
         })
     }
 
     pub(crate) fn sync(&mut self, date: NaiveDate) -> Result<()> {
-        self.synchronized_date = None;
-        self.snapshot = DailySnapshot::Unloaded;
         eprintln!("Синхронизация репозитория для {date}");
-        self.repository
+        let pull_result = self
+            .repository
             .pull()
-            .context("не удалось обновить репозиторий")?;
-        self.reload_after_sync(date)?;
-        self.synchronized_date = Some(date);
+            .context("не удалось обновить репозиторий");
+        self.last_pull_succeeded = pull_result.is_ok();
+        let local_result = self.reload_local(date);
+        pull_result?;
+        local_result?;
         eprintln!("Репозиторий и дейлик за {date} обновлены");
         Ok(())
     }
 
-    fn reload_after_sync(&mut self, date: NaiveDate) -> Result<()> {
+    pub(crate) fn reload_local(&mut self, date: NaiveDate) -> Result<()> {
+        self.snapshot = DailySnapshot::Unloaded;
+        self.delivery.ensure_day(date)?;
         let dailies_dir = self.repository.path().join(&self.dailies_dir);
         self.snapshot.try_load(date, &dailies_dir)?;
-        self.delivery.ensure_day(date)?;
         Ok(())
-    }
-
-    pub(crate) fn reload_local(&mut self, date: NaiveDate) -> Result<()> {
-        ensure!(
-            self.synchronized_date == Some(date),
-            "для этой даты не было успешной синхронизации"
-        );
-        self.reload_after_sync(date)
     }
 
     pub(crate) fn snapshot(&self) -> &DailySnapshot {
         &self.snapshot
     }
 
-    pub(crate) fn delivery(&mut self) -> &mut DeliveryState {
+    pub(crate) fn last_pull_succeeded(&self) -> bool {
+        self.last_pull_succeeded
+    }
+
+    pub(crate) fn delivery(&self) -> &DeliveryState {
+        &self.delivery
+    }
+
+    pub(crate) fn delivery_mut(&mut self) -> &mut DeliveryState {
         &mut self.delivery
     }
 }
@@ -346,7 +373,10 @@ mod tests {
 
         let mut state = DeliveryState::try_open(&path)?;
         assert!(!state.summary_sent(today));
+        assert!(!state.missing_sent(today));
         assert!(!state.reminder_sent(&key));
+        assert!(state.mark_missing_sent(today)?);
+        assert!(!state.mark_missing_sent(today)?);
         assert!(state.mark_summary_sent(today)?);
         assert!(state.mark_reminder_sent(&key)?);
         assert!(!state.mark_summary_sent(today)?);
@@ -355,9 +385,11 @@ mod tests {
 
         let mut reopened = DeliveryState::try_open(&path)?;
         assert!(reopened.summary_sent(today));
+        assert!(reopened.missing_sent(today));
         assert!(reopened.reminder_sent(&key));
         reopened.ensure_day(tomorrow)?;
         assert!(!reopened.summary_sent(tomorrow));
+        assert!(!reopened.missing_sent(tomorrow));
         assert!(!reopened.reminder_sent(&key));
         assert!(!DeliveryState::try_open(&path)?.summary_sent(tomorrow));
         Ok(())

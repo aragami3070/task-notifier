@@ -76,19 +76,21 @@ impl Daily {
 
     fn text_and_time(text: &str) -> Result<(String, Option<DailyTime>)> {
         let text = text.trim();
+        let time_markers = text
+            .split('(')
+            .skip(1)
+            .filter_map(|part| part.split_once(')'))
+            .filter(|(raw_time, _)| Self::looks_like_time(raw_time))
+            .count();
+        ensure!(time_markers <= 1, "у задачи указано несколько времен");
+
         let Some((before_time, suffix)) = text.rsplit_once('(') else {
             return Ok((text.to_owned(), None));
         };
         let Some(raw_time) = suffix.strip_suffix(')') else {
             return Ok((text.to_owned(), None));
         };
-        let looks_like_time = raw_time
-            .trim_start()
-            .as_bytes()
-            .first()
-            .is_some_and(u8::is_ascii_digit)
-            && raw_time.contains(':');
-        if !looks_like_time {
+        if !Self::looks_like_time(raw_time) {
             return Ok((text.to_owned(), None));
         }
 
@@ -104,6 +106,15 @@ impl Daily {
         );
         let time = DailyTime::try_new(hour.parse()?, minute.parse()?)?;
         Ok((before_time.trim_end().to_owned(), Some(time)))
+    }
+
+    fn looks_like_time(raw_time: &str) -> bool {
+        raw_time
+            .trim_start()
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_digit)
+            && raw_time.contains(':')
     }
 
     fn earliest_time_in_branch(&self) -> Option<DailyTime> {
@@ -130,9 +141,10 @@ impl TodayDailies {
         Self { roots }
     }
 
-    pub(crate) fn at(&self, time: DailyTime) -> Vec<ScheduledTask<'_>> {
+    pub(crate) fn due_by(&self, time: DailyTime) -> Vec<ScheduledTask<'_>> {
         let mut found = Vec::new();
-        collect_at(&self.roots, time, &mut Vec::new(), &mut found);
+        collect_due(&self.roots, time, &mut Vec::new(), &mut found);
+        found.sort_by_key(|scheduled| scheduled.task.time);
         found
     }
 
@@ -153,21 +165,21 @@ fn sort_tasks(tasks: &mut [Daily]) {
     });
 }
 
-fn collect_at<'a>(
+fn collect_due<'a>(
     tasks: &'a [Daily],
     time: DailyTime,
     parents: &mut Vec<&'a Daily>,
     found: &mut Vec<ScheduledTask<'a>>,
 ) {
     for task in tasks {
-        if task.time == Some(time) {
+        if task.time.is_some_and(|scheduled| scheduled <= time) {
             found.push(ScheduledTask {
                 task,
                 parents: parents.clone(),
             });
         }
         parents.push(task);
-        collect_at(&task.children, time, parents, found);
+        collect_due(&task.children, time, parents, found);
         parents.pop();
     }
 }
@@ -368,14 +380,12 @@ mod tests {
     }
 
     #[test]
-    fn finds_tasks_by_time() -> Result<()> {
+    fn finds_overdue_tasks_in_time_order() -> Result<()> {
         let dailies = sample_dailies()?;
-        let morning = DailyTime::try_new(9, 20)?;
-        let noon = DailyTime::try_new(12, 0)?;
-
+        assert!(dailies.due_by(DailyTime::try_new(9, 19)?).is_empty());
         assert_eq!(
             dailies
-                .at(morning)
+                .due_by(DailyTime::try_new(9, 20)?)
                 .iter()
                 .map(|scheduled| scheduled.task.text.as_str())
                 .collect::<Vec<_>>(),
@@ -383,13 +393,12 @@ mod tests {
         );
         assert_eq!(
             dailies
-                .at(noon)
+                .due_by(DailyTime::try_new(12, 0)?)
                 .iter()
                 .map(|scheduled| scheduled.task.text.as_str())
                 .collect::<Vec<_>>(),
-            ["созвон", "письмо"]
+            ["отчёт", "перерыв", "созвон", "письмо"]
         );
-        assert!(dailies.at(DailyTime::try_new(10, 0)?).is_empty());
         Ok(())
     }
 
@@ -455,17 +464,17 @@ tags:
         assert_eq!(main[0].children.len(), 1);
         assert_eq!(main[0].children[0].text, "Вложенная задача продолжение");
         assert_eq!(main[0].children[0].time, Some(DailyTime::try_new(9, 20)?));
-        let scheduled = dailies.at(DailyTime::try_new(9, 20)?);
+        let scheduled = dailies.due_by(DailyTime::try_new(9, 20)?);
         assert_eq!(scheduled[0].parents[0].text, main[0].text);
         assert_eq!(scheduled[0].task.text, main[0].children[0].text);
         assert_eq!(
-            dailies.at(DailyTime::try_new(12, 0)?)[0].task.text,
+            dailies.due_by(DailyTime::try_new(12, 0)?)[1].task.text,
             "Быстрая"
         );
         assert_eq!(dailies.for_priority(Priority::Other).count(), 1);
-        assert!(dailies.at(DailyTime::try_new(7, 0)?).is_empty());
-        assert!(dailies.at(DailyTime::try_new(8, 0)?).is_empty());
-        assert!(dailies.at(DailyTime::try_new(13, 0)?).is_empty());
+        assert!(dailies.due_by(DailyTime::try_new(7, 0)?).is_empty());
+        assert!(dailies.due_by(DailyTime::try_new(8, 0)?).is_empty());
+        assert_eq!(dailies.due_by(DailyTime::try_new(13, 0)?).len(), 2);
         Ok(())
     }
 
@@ -480,7 +489,7 @@ tags:
         assert_eq!(main[0].children[0].children[0].text, "Глубокая задача");
         assert_eq!(main[1].text, "Поздняя ветка");
 
-        let scheduled = dailies.at(DailyTime::try_new(9, 20)?);
+        let scheduled = dailies.due_by(DailyTime::try_new(9, 20)?);
         assert_eq!(scheduled.len(), 2);
         assert_eq!(scheduled[0].task.text, "Ранняя задача");
         assert_eq!(scheduled[0].parents.len(), 1);
@@ -503,7 +512,11 @@ tags:
         let main = dailies.for_priority(Priority::Main).collect::<Vec<_>>();
         assert_eq!(main.len(), 1);
         assert_eq!(main[0].text, "Дочерняя");
-        assert!(dailies.at(DailyTime::try_new(9, 20)?)[0].parents.is_empty());
+        assert!(
+            dailies.due_by(DailyTime::try_new(9, 20)?)[0]
+                .parents
+                .is_empty()
+        );
         Ok(())
     }
 
@@ -523,10 +536,19 @@ tags:
     }
 
     #[test]
+    fn rejects_two_times_on_same_line() {
+        let contents = "📝 Main tasks:\n- [ ] Созвон (9:20) (10:00)\n";
+        let error = parse_document(contents).err().unwrap();
+        let message = format!("{error:#}");
+        assert!(message.contains("строке 2"), "{message}");
+        assert!(message.contains("несколько времен"), "{message}");
+    }
+
+    #[test]
     fn reads_time_from_continuation_line() -> Result<()> {
         let contents = "📝 Main tasks:\n- [ ] Задача\n\n  детали (9:20)\n-[ ] Другая задача\n";
         let dailies = parse_document(contents)?;
-        let scheduled = dailies.at(DailyTime::try_new(9, 20)?);
+        let scheduled = dailies.due_by(DailyTime::try_new(9, 20)?);
         assert_eq!(scheduled.len(), 1);
         assert_eq!(scheduled[0].task.text, "Задача детали");
         assert_eq!(dailies.for_priority(Priority::Main).count(), 2);
@@ -560,7 +582,7 @@ tags:
                 dailies,
             } => {
                 assert_eq!(loaded_date, &date);
-                assert_eq!(dailies.at(DailyTime::try_new(9, 20)?).len(), 1);
+                assert_eq!(dailies.due_by(DailyTime::try_new(9, 20)?).len(), 1);
             }
             _ => panic!("ожидался загруженный дейлик"),
         }
