@@ -1,0 +1,19 @@
+services:
+  task-notifier:
+    image: task-notifier:latest
+    env_file: .env
+    environment:
+      GIT_SSH_COMMAND: >-
+        ssh -i /run/secrets/dailies_key
+        -o IdentitiesOnly=yes
+        -o UserKnownHostsFile=/run/secrets/known_hosts
+        -o StrictHostKeyChecking=yes
+        -o BatchMode=yes
+    volumes:
+      - task-notifier-data:/app/data
+      - ./secrets/dailies_key:/run/secrets/dailies_key:ro
+      - ./secrets/known_hosts:/run/secrets/known_hosts:ro
+    restart: unless-stopped
+
+volumes:
+  task-notifier-data:
