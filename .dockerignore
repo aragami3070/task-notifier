@@ -6,3 +6,5 @@ target
 data
 context.md
 README.md
+secrets
+task-notifier.tar.gz
