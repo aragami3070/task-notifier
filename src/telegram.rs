@@ -4,7 +4,7 @@ use anyhow::{Context, Result, bail, ensure};
 use reqwest::blocking::Client;
 use serde_json::{Value, json};
 
-use crate::daily::{Daily, DailySnapshot, Priority, ScheduledTask};
+use crate::daily::{Daily, DailySnapshot, Priority, ScheduledTask, parse_backlog};
 
 const API_URL: &str = "https://api.telegram.org";
 const POLL_TIMEOUT_SECONDS: u64 = 25;
@@ -180,6 +180,18 @@ pub(crate) fn summary_text(snapshot: &DailySnapshot) -> Result<String> {
     }
 }
 
+pub(crate) fn backlog_text(contents: &str) -> Result<String> {
+    let tasks = parse_backlog(contents)?;
+    let mut message = String::from("Backlog на еженедельную рефлексию");
+    if tasks.is_empty() {
+        message.push_str("\nОткрытых задач нет.");
+    }
+    for task in &tasks {
+        append_task(&mut message, task, 0);
+    }
+    Ok(message)
+}
+
 fn append_task(message: &mut String, task: &Daily, depth: usize) {
     message.push('\n');
     message.push_str(&"  ".repeat(depth));
@@ -233,7 +245,9 @@ mod tests {
     use chrono::NaiveDate;
     use serde_json::{Value, json};
 
-    use super::{BotCommand, TelegramClient, parse_command, reminder_text, summary_text};
+    use super::{
+        BotCommand, TelegramClient, backlog_text, parse_command, reminder_text, summary_text,
+    };
     use crate::daily::{Daily, DailySnapshot, DailyTime, Priority, TodayDailies};
 
     type RecordedRequests = Vec<(String, Value)>;
@@ -295,6 +309,28 @@ mod tests {
 
     fn test_date() -> Result<NaiveDate> {
         NaiveDate::from_ymd_opt(2026, 9, 14).context("неверная дата теста")
+    }
+
+    #[test]
+    fn backlog_preserves_open_tasks_and_hierarchy_without_scheduling() -> Result<()> {
+        let text = backlog_text(
+            "---\n- [ ] YAML не задача\n---\n\n# Backlog\n\
+             - [ ] Проект (20:30)\n  пояснение\n  - [ ] Первый шаг (25:90) (1:00)\n\
+             - [x] Сделано\n  - [ ] Скрытый ребёнок\n\
+             - [-] Снято\n  - [ ] Тоже скрыто\n\
+             ## Другое\n- [ ] \n  - [ ] Под пустым родителем\n\
+             - [ ] Последняя (9:00)\n",
+        )?;
+        assert_eq!(
+            text,
+            "Backlog на еженедельную рефлексию\n☐ Проект (20:30) пояснение\n  ☐ Первый шаг (25:90) (1:00)\n☐ Под пустым родителем\n☐ Последняя (9:00)"
+        );
+        assert_eq!(
+            backlog_text("- [x] Готово\n")?,
+            "Backlog на еженедельную рефлексию\nОткрытых задач нет."
+        );
+        assert!(backlog_text("---\ntags: []\n").is_err());
+        Ok(())
     }
 
     #[test]

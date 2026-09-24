@@ -13,13 +13,14 @@ use crate::{
     repository::RepositoryClient,
 };
 
-const STATE_VERSION: &str = "task-notifier-state-v2";
+const STATE_VERSION: &str = "task-notifier-state-v3";
 
 #[derive(Clone, Default)]
 struct DeliveryData {
     date: Option<NaiveDate>,
     summary_sent: bool,
     missing_sent: bool,
+    backlog_sent_date: Option<NaiveDate>,
     reminders: BTreeSet<String>,
 }
 
@@ -57,6 +58,7 @@ impl DeliveryState {
         }
         let next = DeliveryData {
             date: Some(date),
+            backlog_sent_date: self.data.backlog_sent_date,
             ..DeliveryData::default()
         };
         self.save(&next)?;
@@ -66,6 +68,25 @@ impl DeliveryState {
 
     pub(crate) fn summary_sent(&self, date: NaiveDate) -> bool {
         self.data.date == Some(date) && self.data.summary_sent
+    }
+
+    pub(crate) fn backlog_sent(&self, date: NaiveDate) -> bool {
+        self.data.backlog_sent_date == Some(date)
+    }
+
+    pub(crate) fn mark_backlog_sent(&mut self, date: NaiveDate) -> Result<bool> {
+        if self.backlog_sent(date) {
+            return Ok(false);
+        }
+        if self.data.date.is_none() {
+            self.ensure_day(date)?;
+        }
+        let mut next = self.data.clone();
+        next.backlog_sent_date = Some(date);
+        self.save(&next)?;
+        self.data = next;
+        eprintln!("Отмечена отправка backlog за {date}");
+        Ok(true)
     }
 
     pub(crate) fn missing_sent(&self, date: NaiveDate) -> bool {
@@ -128,9 +149,11 @@ impl DeliveryState {
         }
         let temp = self.path.with_extension("tmp");
         let mut contents = format!(
-            "{STATE_VERSION}\n{date}\n{}\n{}\n",
+            "{STATE_VERSION}\n{date}\n{}\n{}\n{}\n",
             if data.missing_sent { "1" } else { "0" },
-            if data.summary_sent { "1" } else { "0" }
+            if data.summary_sent { "1" } else { "0" },
+            data.backlog_sent_date
+                .map_or_else(|| "-".to_owned(), |date| date.to_string())
         );
         for reminder in &data.reminders {
             contents.push_str(reminder);
@@ -156,8 +179,9 @@ impl DeliveryState {
 
 fn parse_state(contents: &str) -> Result<DeliveryData> {
     let mut lines = contents.lines();
+    let version = lines.next();
     ensure!(
-        lines.next() == Some(STATE_VERSION),
+        matches!(version, Some(STATE_VERSION | "task-notifier-state-v2")),
         "неизвестная версия состояния"
     );
     let date = lines
@@ -175,6 +199,17 @@ fn parse_state(contents: &str) -> Result<DeliveryData> {
         Some("1") => true,
         _ => anyhow::bail!("в состоянии неверная отметка сводки"),
     };
+    let backlog_sent_date = if version == Some(STATE_VERSION) {
+        match lines.next().context("в состоянии нет отметки backlog")? {
+            "-" => None,
+            date => Some(
+                date.parse::<NaiveDate>()
+                    .context("в состоянии неверная дата backlog")?,
+            ),
+        }
+    } else {
+        None
+    };
     let mut reminders = BTreeSet::new();
     for reminder in lines {
         ensure!(
@@ -189,6 +224,7 @@ fn parse_state(contents: &str) -> Result<DeliveryData> {
         date: Some(date),
         summary_sent,
         missing_sent,
+        backlog_sent_date,
         reminders,
     })
 }
@@ -299,6 +335,12 @@ impl AppState {
 
     pub(crate) fn snapshot(&self) -> &DailySnapshot {
         &self.snapshot
+    }
+
+    pub(crate) fn read_backlog(&self) -> Result<String> {
+        let path = self.repository.path().join("back_log_tasks.md");
+        fs::read_to_string(&path)
+            .with_context(|| format!("не удалось прочитать {}", path.display()))
     }
 
     pub(crate) fn last_pull_succeeded(&self) -> bool {
@@ -446,6 +488,37 @@ mod tests {
         let path = dir.0.join("delivery.state");
         fs::write(&path, "bad version\n2026-09-14\n1\n")?;
         assert!(DeliveryState::try_open(&path).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn v2_marks_survive_migration_and_backlog_survives_day_change() -> Result<()> {
+        let dir = TestDir::new()?;
+        let path = dir.0.join("delivery.state");
+        let saturday = date(2026, 9, 26)?;
+        let sunday = date(2026, 9, 27)?;
+        fs::write(&path, "task-notifier-state-v2\n2026-09-26\n1\n1\n6162\n")?;
+        let key = ReminderKey {
+            date: saturday,
+            value: "6162".to_owned(),
+        };
+        let mut state = DeliveryState::try_open(&path)?;
+        assert!(state.summary_sent(saturday));
+        assert!(state.missing_sent(saturday));
+        assert!(state.reminder_sent(&key));
+        assert!(!state.backlog_sent(saturday));
+        assert!(state.mark_backlog_sent(saturday)?);
+        assert!(!state.mark_backlog_sent(saturday)?);
+        let mut reopened = DeliveryState::try_open(&path)?;
+        assert!(reopened.summary_sent(saturday));
+        assert!(reopened.missing_sent(saturday));
+        assert!(reopened.reminder_sent(&key));
+        assert!(reopened.backlog_sent(saturday));
+        reopened.ensure_day(sunday)?;
+        let reopened = DeliveryState::try_open(&path)?;
+        assert!(!reopened.summary_sent(sunday));
+        assert!(reopened.backlog_sent(saturday));
+        assert!(!reopened.backlog_sent(date(2026, 10, 3)?));
         Ok(())
     }
 }

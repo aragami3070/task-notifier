@@ -64,14 +64,17 @@ impl Daily {
             ensure!(self.time.is_none(), "у задачи указано несколько времен");
             self.time = Some(time);
         }
+        self.append_text(&text);
+        Ok(())
+    }
 
+    fn append_text(&mut self, text: &str) {
         if !text.is_empty() {
             if !self.text.is_empty() {
                 self.text.push(' ');
             }
-            self.text.push_str(&text);
+            self.text.push_str(text);
         }
-        Ok(())
     }
 
     fn text_and_time(text: &str) -> Result<(String, Option<DailyTime>)> {
@@ -279,16 +282,43 @@ fn finish_task(pending: &mut Vec<PendingTask>, roots: &mut Vec<Daily>) {
 }
 
 fn parse_document(contents: &str) -> Result<TodayDailies> {
+    Ok(TodayDailies::new(parse_tasks(contents, false)?))
+}
+
+pub(crate) fn parse_backlog(contents: &str) -> Result<Vec<Daily>> {
+    parse_tasks(contents, true)
+}
+
+fn parse_tasks(contents: &str, backlog: bool) -> Result<Vec<Daily>> {
     let mut roots = Vec::new();
-    let mut priority = None;
+    let mut priority = backlog.then_some(Priority::Other);
     let mut pending = Vec::<PendingTask>::new();
+    let mut frontmatter = false;
 
     for (index, line) in contents.lines().enumerate() {
+        if backlog && index == 0 && line.trim() == "---" {
+            frontmatter = true;
+            continue;
+        }
+        if frontmatter {
+            if line.trim() == "---" {
+                frontmatter = false;
+            }
+            continue;
+        }
+        if backlog && line.trim_start().starts_with('#') {
+            while !pending.is_empty() {
+                finish_task(&mut pending, &mut roots);
+            }
+            continue;
+        }
         if let Some(next_priority) = section(line) {
             while !pending.is_empty() {
                 finish_task(&mut pending, &mut roots);
             }
-            priority = next_priority;
+            if !backlog {
+                priority = next_priority;
+            }
             continue;
         }
 
@@ -301,7 +331,18 @@ fn parse_document(contents: &str) -> Result<TodayDailies> {
             }
             let task = priority
                 .filter(|_| !pending.last().is_some_and(|entry| entry.task.is_none()))
-                .map(|priority| Daily::try_new(checkbox.mark, checkbox.title, priority))
+                .map(|priority| {
+                    if backlog {
+                        Ok((checkbox.mark == ' ').then(|| Daily {
+                            text: checkbox.title.trim().to_owned(),
+                            time: None,
+                            priority,
+                            children: Vec::new(),
+                        }))
+                    } else {
+                        Daily::try_new(checkbox.mark, checkbox.title, priority)
+                    }
+                })
                 .transpose()
                 .with_context(|| format!("ошибка в строке {}", index + 1))?
                 .flatten();
@@ -313,15 +354,20 @@ fn parse_document(contents: &str) -> Result<TodayDailies> {
         }
 
         if let Some(task) = pending.last_mut().and_then(|entry| entry.task.as_mut()) {
-            task.append_line(line)
-                .with_context(|| format!("ошибка в строке {}", index + 1))?;
+            if backlog {
+                task.append_text(line.trim());
+            } else {
+                task.append_line(line)
+                    .with_context(|| format!("ошибка в строке {}", index + 1))?;
+            }
         }
     }
 
     while !pending.is_empty() {
         finish_task(&mut pending, &mut roots);
     }
-    Ok(TodayDailies::new(roots))
+    ensure!(!frontmatter, "не закрыт YAML-заголовок backlog");
+    Ok(roots)
 }
 
 #[cfg(test)]

@@ -10,7 +10,7 @@ use crate::{
     repository::RepositoryClient,
     schedule::Tick,
     state::{AppState, ReminderKey},
-    telegram::{BotCommand, TelegramClient, reminder_text, summary_text},
+    telegram::{BotCommand, TelegramClient, backlog_text, reminder_text, summary_text},
 };
 
 const STALE_NOTE: &str = "⚠ Git не обновился; данные из локальной копии.\n";
@@ -23,9 +23,11 @@ pub(crate) struct App {
     last_tick: Option<i64>,
     last_sync_attempt: Option<i64>,
     last_pull_date: Option<NaiveDate>,
+    last_backlog_pull_date: Option<NaiveDate>,
     has_synced: bool,
     sync_error_notified: bool,
     data_error_notified: bool,
+    backlog_error_notified: bool,
     delivery_error_notified_date: Option<NaiveDate>,
 }
 
@@ -48,9 +50,11 @@ impl App {
             last_tick: None,
             last_sync_attempt: None,
             last_pull_date: None,
+            last_backlog_pull_date: None,
             has_synced: false,
             sync_error_notified: false,
             data_error_notified: false,
+            backlog_error_notified: false,
             delivery_error_notified_date: None,
         })
     }
@@ -82,8 +86,12 @@ impl App {
     }
 
     fn on_tick(&mut self, tick: &Tick) {
-        if should_sync(self.has_synced, self.last_pull_date, tick)
-            && self.last_sync_attempt != Some(tick.minute)
+        if should_sync(
+            self.has_synced,
+            self.last_pull_date,
+            self.last_backlog_pull_date,
+            tick,
+        ) && self.last_sync_attempt != Some(tick.minute)
         {
             self.last_sync_attempt = Some(tick.minute);
             if let Err(error) = self.sync(tick) {
@@ -114,10 +122,26 @@ impl App {
         if self.has_synced && tick.pull_due {
             self.last_pull_date = Some(tick.date);
         }
+        if self.has_synced
+            && let Some(date) = tick.backlog_pull_date
+        {
+            self.last_backlog_pull_date = Some(date);
+        }
         result
     }
 
     fn process_day_logged(&mut self, tick: &Tick) {
+        match self.process_backlog(tick) {
+            Ok(()) => self.backlog_error_notified = false,
+            Err(error) => {
+                eprintln!("Ошибка еженедельной отправки backlog: {error:#}");
+                if !self.backlog_error_notified {
+                    self.backlog_error_notified = self.notify_error(
+                        "Не удалось прочитать или отправить back_log_tasks.md для рефлексии. Подробности в логах.",
+                    );
+                }
+            }
+        }
         match self.process_day(tick) {
             Ok(()) => {
                 self.data_error_notified = false;
@@ -134,6 +158,21 @@ impl App {
                 }
             }
         }
+    }
+
+    fn process_backlog(&mut self, tick: &Tick) -> Result<()> {
+        let Some(date) = tick.backlog_date else {
+            return Ok(());
+        };
+        if self.state.delivery().backlog_sent(date) {
+            return Ok(());
+        }
+        let contents = self.state.read_backlog()?;
+        let text = self.with_freshness_note(backlog_text(&contents)?);
+        self.telegram.send_message(&text)?;
+        self.state.delivery_mut().mark_backlog_sent(date)?;
+        eprintln!("Backlog для рефлексии за {date} отправлен");
+        Ok(())
     }
 
     fn process_day(&mut self, tick: &Tick) -> Result<()> {
@@ -302,8 +341,17 @@ fn report_repository_startup_error(telegram: &TelegramClient, error: &anyhow::Er
     }
 }
 
-fn should_sync(has_synced: bool, last_pull_date: Option<NaiveDate>, tick: &Tick) -> bool {
-    !has_synced || (tick.pull_due && last_pull_date != Some(tick.date))
+fn should_sync(
+    has_synced: bool,
+    last_pull_date: Option<NaiveDate>,
+    last_backlog_pull_date: Option<NaiveDate>,
+    tick: &Tick,
+) -> bool {
+    !has_synced
+        || (tick.pull_due && last_pull_date != Some(tick.date))
+        || tick
+            .backlog_pull_date
+            .is_some_and(|date| last_backlog_pull_date != Some(date))
 }
 
 #[cfg(test)]
@@ -344,12 +392,12 @@ mod tests {
                 .single()
                 .unwrap(),
         )?;
-        assert!(should_sync(false, None, &before));
-        assert!(!should_sync(true, None, &before));
-        assert!(should_sync(true, None, &five));
-        assert!(should_sync(false, None, &later));
-        assert!(!should_sync(true, Some(five.date), &later));
-        assert!(should_sync(true, Some(five.date), &tomorrow));
+        assert!(should_sync(false, None, None, &before));
+        assert!(!should_sync(true, None, None, &before));
+        assert!(should_sync(true, None, None, &five));
+        assert!(should_sync(false, None, None, &later));
+        assert!(!should_sync(true, Some(five.date), None, &later));
+        assert!(should_sync(true, Some(five.date), None, &tomorrow));
         Ok(())
     }
 }
