@@ -14,6 +14,7 @@ const MESSAGE_LIMIT: usize = 4096;
 pub(crate) enum BotCommand {
     Start,
     Pull,
+    Backlog,
 }
 
 pub(crate) struct PollResult {
@@ -149,6 +150,7 @@ fn parse_command(text: &str) -> Option<BotCommand> {
     match text.split_whitespace().next()? {
         "/start" => Some(BotCommand::Start),
         "/pull" => Some(BotCommand::Pull),
+        "/back_log" => Some(BotCommand::Backlog),
         _ => None,
     }
 }
@@ -341,14 +343,20 @@ mod tests {
                 {"update_id": 10, "message": {"chat": {"id": 12, "type": "private"}, "text": "/pull"}},
                 {"update_id": 11, "message": {"chat": {"id": 42, "type": "group"}, "text": "/pull"}},
                 {"update_id": 12, "message": {"chat": {"id": 42, "type": "private"}, "text": "/start hello"}},
-                {"update_id": 13, "message": {"chat": {"id": 42, "type": "private"}, "text": "/pull"}}
+                {"update_id": 13, "message": {"chat": {"id": 42, "type": "private"}, "text": "/pull"}},
+                {"update_id": 14, "message": {"chat": {"id": 12, "type": "private"}, "text": "/back_log"}},
+                {"update_id": 15, "message": {"chat": {"id": 42, "type": "group"}, "text": "/back_log"}},
+                {"update_id": 16, "message": {"chat": {"id": 42, "type": "private"}, "text": "/back_log"}}
             ]}),
         ])?;
         let client = TelegramClient::try_new_at("test-secret".to_owned(), 42, &url)?;
         client.send_message("☐ Проверить")?;
         let polled = client.poll_commands(Some(10), 1)?;
-        assert_eq!(polled.next_offset, Some(14));
-        assert_eq!(polled.commands, vec![BotCommand::Start, BotCommand::Pull]);
+        assert_eq!(polled.next_offset, Some(17));
+        assert_eq!(
+            polled.commands,
+            vec![BotCommand::Start, BotCommand::Pull, BotCommand::Backlog]
+        );
 
         let requests = server
             .join()
@@ -416,6 +424,7 @@ mod tests {
     #[test]
     fn parses_only_supported_commands() {
         assert_eq!(parse_command("/pull"), Some(BotCommand::Pull));
+        assert_eq!(parse_command("/back_log"), Some(BotCommand::Backlog));
         assert_eq!(parse_command("/start argument"), Some(BotCommand::Start));
         assert_eq!(parse_command("/unknown"), None);
         assert_eq!(parse_command("hello"), None);

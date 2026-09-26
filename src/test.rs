@@ -19,7 +19,7 @@ use crate::{
     repository::RepositoryClient,
     schedule::Tick,
     state::{AppState, ReminderKey},
-    telegram::TelegramClient,
+    telegram::{BotCommand, TelegramClient},
 };
 
 struct TestDir(PathBuf);
@@ -250,6 +250,55 @@ fn backlog_tick(month: u32, day: u32, hour: u32) -> Result<Tick> {
             .single()
             .unwrap(),
     )
+}
+
+#[test]
+fn backlog_command_repeats_on_request_without_changing_scheduled_delivery() -> Result<()> {
+    let dir = TestDir::new()?;
+    let (api_url, server) = mock_telegram(3)?;
+    let mut app = backlog_app(&dir, &api_url)?;
+    fs::write(
+        dir.0.join("repository/back_log_tasks.md"),
+        "- [ ] Проверить backlog",
+    )?;
+    let saturday = backlog_tick(9, 26, 21)?;
+    app.handle_command(BotCommand::Backlog)?;
+    assert!(!app.state.delivery().backlog_sent(saturday.date));
+    app.process_backlog(&saturday)?;
+    assert!(app.state.delivery().backlog_sent(saturday.date));
+    app.handle_command(BotCommand::Backlog)?;
+    let messages = server
+        .join()
+        .map_err(|_| anyhow::anyhow!("сервер упал"))??;
+    assert_eq!(
+        messages,
+        vec![
+            "Backlog на еженедельную рефлексию\n☐ Проверить backlog";
+            3
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn backlog_command_reports_missing_file_and_can_be_retried_with_stale_data() -> Result<()> {
+    let dir = TestDir::new()?;
+    let (api_url, server) = mock_telegram(2)?;
+    let mut app = backlog_app(&dir, &api_url)?;
+    app.has_synced = false;
+    app.handle_command(BotCommand::Backlog)?;
+    fs::write(
+        dir.0.join("repository/back_log_tasks.md"),
+        "- [ ] Локальная задача",
+    )?;
+    app.handle_command(BotCommand::Backlog)?;
+    let messages = server
+        .join()
+        .map_err(|_| anyhow::anyhow!("сервер упал"))??;
+    assert!(messages[0].contains("Не удалось прочитать или отправить back_log_tasks.md"));
+    assert!(messages[1].contains("данные из локальной копии"));
+    assert!(messages[1].contains("☐ Локальная задача"));
+    Ok(())
 }
 
 #[test]

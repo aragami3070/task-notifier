@@ -167,12 +167,16 @@ impl App {
         if self.state.delivery().backlog_sent(date) {
             return Ok(());
         }
-        let contents = self.state.read_backlog()?;
-        let text = self.with_freshness_note(backlog_text(&contents)?);
-        self.telegram.send_message(&text)?;
+        self.send_backlog()?;
         self.state.delivery_mut().mark_backlog_sent(date)?;
         log::info!("Backlog для рефлексии за {date} отправлен");
         Ok(())
+    }
+
+    fn send_backlog(&self) -> Result<()> {
+        let contents = self.state.read_backlog()?;
+        let text = self.with_freshness_note(backlog_text(&contents)?);
+        self.telegram.send_message(&text)
     }
 
     fn process_day(&mut self, tick: &Tick) -> Result<()> {
@@ -250,9 +254,18 @@ impl App {
             BotCommand::Start => {
                 if let Err(error) = self
                     .telegram
-                    .send_message("Бот работает. /pull — обновить дейлики.")
+                    .send_message("Бот работает. /pull — обновить репозиторий. /back_log — показать backlog из локальной копии.")
                 {
                     log::error!("Не удалось ответить на /start: {error:#}");
+                }
+            }
+            BotCommand::Backlog => {
+                match self.send_backlog() {
+                    Ok(()) => log::info!("Backlog отправлен по команде /back_log"),
+                    Err(error) => {
+                        log::error!("Ошибка /back_log: {error:#}");
+                        self.notify_error("Не удалось прочитать или отправить back_log_tasks.md. Подробности в логах.");
+                    }
                 }
             }
             BotCommand::Pull => {
