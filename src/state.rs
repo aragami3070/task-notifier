@@ -41,7 +41,7 @@ impl DeliveryState {
                     .with_context(|| format!("не удалось прочитать {}", path.display()));
             }
         };
-        eprintln!(
+        log::info!(
             "Состояние отправок загружено: дата={:?}, напоминаний={}",
             data.date,
             data.reminders.len()
@@ -54,7 +54,7 @@ impl DeliveryState {
             return Ok(());
         }
         if let Some(previous) = self.data.date {
-            eprintln!("Пропускаем отправки за прошедшую дату {previous}");
+            log::info!("Пропускаем отправки за прошедшую дату {previous}");
         }
         let next = DeliveryData {
             date: Some(date),
@@ -85,7 +85,7 @@ impl DeliveryState {
         next.backlog_sent_date = Some(date);
         self.save(&next)?;
         self.data = next;
-        eprintln!("Отмечена отправка backlog за {date}");
+        log::debug!("Отмечена отправка backlog за {date}");
         Ok(true)
     }
 
@@ -102,7 +102,7 @@ impl DeliveryState {
         next.missing_sent = true;
         self.save(&next)?;
         self.data = next;
-        eprintln!("Отмечено сообщение об отсутствующем дейлике за {date}");
+        log::debug!("Отмечено сообщение об отсутствующем дейлике за {date}");
         Ok(true)
     }
 
@@ -115,7 +115,7 @@ impl DeliveryState {
         next.summary_sent = true;
         self.save(&next)?;
         self.data = next;
-        eprintln!("Отмечена отправка утренней сводки за {date}");
+        log::debug!("Отмечена отправка утренней сводки за {date}");
         Ok(true)
     }
 
@@ -132,7 +132,7 @@ impl DeliveryState {
         next.reminders.insert(key.value.clone());
         self.save(&next)?;
         self.data = next;
-        eprintln!("Отмечена отправка напоминания за {}", key.date);
+        log::debug!("Отмечена отправка напоминания за {}", key.date);
         Ok(true)
     }
 
@@ -312,7 +312,7 @@ impl AppState {
     }
 
     pub(crate) fn sync(&mut self, date: NaiveDate) -> Result<()> {
-        eprintln!("Синхронизация репозитория для {date}");
+        log::info!("Синхронизация репозитория для {date}");
         let pull_result = self
             .repository
             .pull()
@@ -321,7 +321,7 @@ impl AppState {
         let local_result = self.reload_local(date);
         pull_result?;
         local_result?;
-        eprintln!("Репозиторий и дейлик за {date} обновлены");
+        log::info!("Репозиторий и дейлик за {date} обновлены");
         Ok(())
     }
 

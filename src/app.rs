@@ -60,7 +60,7 @@ impl App {
     }
 
     pub(crate) fn run(mut self) -> Result<()> {
-        eprintln!("Бот запущен, часовой пояс: {}", self.timezone);
+        log::info!("Бот запущен, часовой пояс: {}", self.timezone);
         loop {
             let now = Utc::now().with_timezone(&self.timezone);
             let tick = Tick::at(now)?;
@@ -78,7 +78,7 @@ impl App {
                     }
                 }
                 Err(error) => {
-                    eprintln!("Ошибка получения команд Telegram: {error:#}");
+                    log::error!("Ошибка получения команд Telegram: {error:#}");
                     thread::sleep(Duration::from_secs(5));
                 }
             }
@@ -95,7 +95,7 @@ impl App {
         {
             self.last_sync_attempt = Some(tick.minute);
             if let Err(error) = self.sync(tick) {
-                eprintln!("Ошибка синхронизации: {error:#}");
+                log::error!("Ошибка синхронизации: {error:#}");
                 if !self.sync_error_notified {
                     self.sync_error_notified = self.notify_error(self.sync_failure_message());
                 }
@@ -106,7 +106,7 @@ impl App {
         let current = match Tick::at(Utc::now().with_timezone(&self.timezone)) {
             Ok(current) => current,
             Err(error) => {
-                eprintln!("Не удалось определить текущее время: {error:#}");
+                log::error!("Не удалось определить текущее время: {error:#}");
                 return;
             }
         };
@@ -134,7 +134,7 @@ impl App {
         match self.process_backlog(tick) {
             Ok(()) => self.backlog_error_notified = false,
             Err(error) => {
-                eprintln!("Ошибка еженедельной отправки backlog: {error:#}");
+                log::error!("Ошибка еженедельной отправки backlog: {error:#}");
                 if !self.backlog_error_notified {
                     self.backlog_error_notified = self.notify_error(
                         "Не удалось прочитать или отправить back_log_tasks.md для рефлексии. Подробности в логах.",
@@ -150,7 +150,7 @@ impl App {
                 }
             }
             Err(error) => {
-                eprintln!("Ошибка обработки дейлика за {}: {error:#}", tick.date);
+                log::error!("Ошибка обработки дейлика за {}: {error:#}", tick.date);
                 if !self.data_error_notified {
                     self.data_error_notified = self.notify_error(
                         "Не удалось прочитать сегодняшний дейлик. Подробности в логах.",
@@ -171,7 +171,7 @@ impl App {
         let text = self.with_freshness_note(backlog_text(&contents)?);
         self.telegram.send_message(&text)?;
         self.state.delivery_mut().mark_backlog_sent(date)?;
-        eprintln!("Backlog для рефлексии за {date} отправлен");
+        log::info!("Backlog для рефлексии за {date} отправлен");
         Ok(())
     }
 
@@ -182,16 +182,16 @@ impl App {
         }
         let pending = self.pending_reminders(tick)?;
         if !pending.is_empty() {
-            eprintln!("Напоминаний к отправке за {}: {}", tick.date, pending.len());
+            log::info!("Напоминаний к отправке за {}: {}", tick.date, pending.len());
         }
         for (key, text) in pending {
             if Utc::now().with_timezone(&self.timezone).date_naive() != tick.date {
-                eprintln!("Дата изменилась во время отправки; старые напоминания пропущены");
+                log::warn!("Дата изменилась во время отправки; старые напоминания пропущены");
                 break;
             }
             match self.telegram.send_message(&text) {
                 Ok(()) => match self.state.delivery_mut().mark_reminder_sent(&key) {
-                    Ok(_) => eprintln!("Напоминание отправлено за {}", tick.date),
+                    Ok(_) => log::info!("Напоминание отправлено за {}", tick.date),
                     Err(error) => self.report_delivery_error(tick.date, &error),
                 },
                 Err(error) => self.report_delivery_error(tick.date, &error),
@@ -226,7 +226,7 @@ impl App {
                 Ok(())
             });
         match result {
-            Ok(()) => eprintln!("Утренняя сводка за {} отправлена", tick.date),
+            Ok(()) => log::info!("Утренняя сводка за {} отправлена", tick.date),
             Err(error) => self.report_delivery_error(tick.date, &error),
         }
     }
@@ -252,7 +252,7 @@ impl App {
                     .telegram
                     .send_message("Бот работает. /pull — обновить дейлики.")
                 {
-                    eprintln!("Не удалось ответить на /start: {error:#}");
+                    log::error!("Не удалось ответить на /start: {error:#}");
                 }
             }
             BotCommand::Pull => {
@@ -263,11 +263,11 @@ impl App {
                         self.sync_error_notified = false;
                         if let Err(error) = self.telegram.send_message("Репозиторий обновлён.")
                         {
-                            eprintln!("Не удалось ответить на /pull: {error:#}");
+                            log::error!("Не удалось ответить на /pull: {error:#}");
                         }
                     }
                     Err(error) => {
-                        eprintln!("Ошибка /pull: {error:#}");
+                        log::error!("Ошибка /pull: {error:#}");
                         if !self.has_synced {
                             self.last_pull_date = None;
                         }
@@ -312,14 +312,14 @@ impl App {
         match self.telegram.send_message(message) {
             Ok(()) => true,
             Err(error) => {
-                eprintln!("Не удалось сообщить об ошибке в Telegram: {error:#}");
+                log::error!("Не удалось сообщить об ошибке в Telegram: {error:#}");
                 false
             }
         }
     }
 
     fn report_delivery_error(&mut self, date: NaiveDate, error: &anyhow::Error) {
-        eprintln!("Не удалось отправить уведомление или сохранить отметку: {error:#}");
+        log::error!("Не удалось отправить уведомление или сохранить отметку: {error:#}");
         if self.delivery_error_notified_date != Some(date)
             && self.notify_error("Не удалось отправить одно из уведомлений. Подробности в логах.")
         {
@@ -335,9 +335,9 @@ fn report_repository_startup_error(telegram: &TelegramClient, error: &anyhow::Er
          Проверьте DAILIES_REPO_URL, доступ к репозиторию и origin в data/repository. \
          После исправления перезапустите контейнер."
     );
-    eprintln!("{message}");
+    log::error!("{message}");
     if let Err(send_error) = telegram.send_message(&message) {
-        eprintln!("Не удалось сообщить об ошибке запуска в Telegram: {send_error:#}");
+        log::error!("Не удалось сообщить об ошибке запуска в Telegram: {send_error:#}");
     }
 }
 
