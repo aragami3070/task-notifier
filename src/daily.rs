@@ -112,12 +112,10 @@ impl Daily {
     }
 
     fn looks_like_time(raw_time: &str) -> bool {
-        raw_time
-            .trim_start()
-            .as_bytes()
-            .first()
-            .is_some_and(u8::is_ascii_digit)
-            && raw_time.contains(':')
+        let Some((hour, _)) = raw_time.trim_start().split_once(':') else {
+            return false;
+        };
+        !hour.is_empty() && hour.bytes().all(|byte| byte.is_ascii_digit())
     }
 
     fn earliest_time_in_branch(&self) -> Option<DailyTime> {
@@ -579,6 +577,23 @@ tags:
         let contents = "📝 Main tasks:\n- [ ] Задача (9:20)\n  детали (12:00)\n";
         let error = parse_document(contents).err().unwrap();
         assert!(format!("{error:#}").contains("несколько времен"));
+    }
+
+    #[test]
+    fn keeps_descriptive_time_in_parentheses() -> Result<()> {
+        let contents = "📝 Main tasks:\n- [ ] Право: презентация к практике 19.11 + довести дз (3 часа, до 17:30) (14:00)\n- [ ] Другая задача (3 часа, до 17:30)\n";
+        let dailies = parse_document(contents)?;
+        let tasks = dailies.for_priority(Priority::Main).collect::<Vec<_>>();
+        assert_eq!(tasks.len(), 2);
+        assert_eq!(
+            tasks[0].text,
+            "Право: презентация к практике 19.11 + довести дз (3 часа, до 17:30)"
+        );
+        assert_eq!(tasks[0].time, Some(DailyTime::try_new(14, 0)?));
+        assert_eq!(tasks[1].text, "Другая задача (3 часа, до 17:30)");
+        assert_eq!(tasks[1].time, None);
+        assert_eq!(dailies.due_by(DailyTime::try_new(14, 0)?).len(), 1);
+        Ok(())
     }
 
     #[test]
